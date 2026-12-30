@@ -9,6 +9,7 @@ import java.util.zip.*;
 import org.json.*;
 
 class Porter {
+    private static final String[] NOTE_TYPES = {"", "Alt Animation", "Hey!", "Hurt Note", "GF Sing", "No Animation"};
     private final String key, model;
     private final Consumer<String> log;
     private final StringBuilder report = new StringBuilder("Porting report. Playtest everything.\n");
@@ -17,6 +18,7 @@ class Porter {
     private final Map<String, String[]> songChars = new HashMap<>();
     private ZipFile zip;
     private ZipOutputStream out;
+    private String guides;
 
     Porter(String key, String model, Consumer<String> log) {
         this.key = key;
@@ -29,6 +31,7 @@ class Porter {
             zip = z;
             out = o;
             index();
+            guides = resource("porting_guide.md") + "\n" + resource("lua_api.md");
             write("_polymod_meta.json", new JSONObject().put("title", "Ported mod")
                     .put("description", "Ported from Psych Engine").put("api_version", "0.8.0")
                     .put("mod_version", "1.0.0").put("license", "Keep the original mod's credits").toString(2));
@@ -66,7 +69,7 @@ class Porter {
         String lower = name.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".lua") || lower.endsWith(".hx")) script(p);
         else if (p.startsWith("characters/") && lower.endsWith(".json")) character(p, id(base(name)));
-        else if (p.startsWith("stages/") && lower.endsWith(".json")) stage(p, id(base(name)));
+        else if (p.startsWith("stages/") && lower.endsWith(".json")) stage(p, stageId(base(name)));
         else if (p.startsWith("weeks/") && lower.endsWith(".json")) week(p, base(name));
         else if (p.startsWith("songs/") && lower.endsWith(".ogg")) audio(p, name);
         else if (p.startsWith("images/icons/") || p.startsWith("images/storymenu/")) copy(p, p);
@@ -99,8 +102,7 @@ class Porter {
         JSONObject notes = new JSONObject(), speeds = new JSONObject(), first = null;
         JSONArray events = new JSONArray(), times = new JSONArray();
         for (Map.Entry<String, String> d : diffs.entrySet()) {
-            JSONObject root = json(d.getValue());
-            JSONObject c = root.optJSONObject("song") != null ? root.getJSONObject("song") : root;
+            JSONObject c = songObject(d.getValue());
             boolean v1 = c.optString("format").startsWith("psych_v1");
             boolean main = first == null;
             if (main) first = c;
@@ -125,14 +127,19 @@ class Porter {
                     JSONArray n = sn.getJSONArray(j);
                     int data = n.getInt(1);
                     if (data < 0) {
-                        note(song + ": old-style event note skipped");
+                        if (main) event(song, events, n.getDouble(0), n.optString(2), n.optString(3), n.optString(4));
                         continue;
                     }
                     int lane = data % 8;
                     if (!v1) lane = data % 4 + ((must == (lane < 4)) ? 0 : 4);
                     JSONObject note = new JSONObject().put("t", n.getDouble(0)).put("d", lane).put("l", n.optDouble(2, 0));
-                    String kind = n.optString(3, "");
-                    if (!kind.isEmpty() && !kind.equals("true")) {
+                    Object raw = n.opt(3);
+                    String kind = raw instanceof String ? (String) raw : "";
+                    if (raw instanceof Number) {
+                        int t = ((Number) raw).intValue();
+                        if (t > 0 && t < NOTE_TYPES.length) kind = NOTE_TYPES[t];
+                    }
+                    if (!kind.isEmpty()) {
                         note.put("k", kind);
                         note(song + ": note type '" + kind + "' needs a NoteKind script");
                     }
@@ -146,18 +153,14 @@ class Porter {
             if (main) events(song, c.optJSONArray("events"), events);
         }
         String extra = "data/" + folder + "/events.json";
-        if (files.containsKey(extra)) {
-            JSONObject root = json(extra);
-            JSONObject c = root.optJSONObject("song") != null ? root.getJSONObject("song") : root;
-            events(song, c.optJSONArray("events"), events);
-        }
+        if (files.containsKey(extra)) events(song, songObject(extra).optJSONArray("events"), events);
         String bf = id(first.optString("player1", "bf")), dad = id(first.optString("player2", "dad"));
+        String gf = id(first.optString("gfVersion", first.optString("player3", "gf")));
         songChars.put(song, new String[]{bf, dad});
         JSONObject play = new JSONObject().put("songVariations", new JSONArray())
                 .put("difficulties", new JSONArray(diffs.keySet()))
-                .put("characters", new JSONObject().put("player", bf).put("opponent", dad)
-                        .put("girlfriend", id(first.optString("gfVersion", "gf"))))
-                .put("stage", id(first.optString("stage", "mainStage"))).put("noteStyle", "funkin");
+                .put("characters", new JSONObject().put("player", bf).put("opponent", dad).put("girlfriend", gf))
+                .put("stage", stageId(first.optString("stage", "stage"))).put("noteStyle", "funkin");
         String dir = "data/songs/" + song + "/" + song;
         write(dir + "-metadata.json", new JSONObject().put("version", "2.2.4")
                 .put("songName", first.optString("song", folder)).put("artist", "Unknown").put("timeFormat", "ms")
@@ -167,34 +170,54 @@ class Porter {
         log.accept("Chart: " + song);
     }
 
+    private JSONObject songObject(String p) throws Exception {
+        JSONObject root = json(p);
+        return root.optJSONObject("song") != null ? root.getJSONObject("song") : root;
+    }
+
     private void events(String song, JSONArray in, JSONArray target) throws Exception {
         for (int i = 0; in != null && i < in.length(); i++) {
             JSONArray group = in.getJSONArray(i), items = group.getJSONArray(1);
             for (int j = 0; j < items.length(); j++) {
                 JSONArray e = items.getJSONArray(j);
-                target.put(new JSONObject().put("t", group.getDouble(0)).put("e", e.getString(0))
-                        .put("v", new JSONObject().put("value1", e.optString(1)).put("value2", e.optString(2))));
-                note(song + ": event '" + e.getString(0) + "' needs a SongEvent script");
+                event(song, target, group.getDouble(0), e.optString(0), e.optString(1), e.optString(2));
             }
         }
     }
 
+    private void event(String song, JSONArray target, double t, String name, String a, String b) throws Exception {
+        target.put(new JSONObject().put("t", t).put("e", name).put("v", new JSONObject().put("value1", a).put("value2", b)));
+        note(song + ": event '" + name + "' needs a SongEvent script");
+    }
+
     private void character(String p, String name) throws Exception {
         JSONObject c = json(p);
-        String image = c.optString("image");
+        String[] sheets = c.optString("image").split(",");
+        String image = sheets[0].trim();
         String type = files.containsKey("images/" + image + "/Animation.json") ? "animateatlas"
-                : files.containsKey("images/" + image + ".txt") ? "packer" : "sparrow";
-        if (!type.equals("sparrow") || image.contains(",")) note(name + ": check its spritesheet (" + type + ")");
+                : files.containsKey("images/" + image + ".txt") ? "packer"
+                : sheets.length > 1 ? "multisparrow" : "sparrow";
+        if (!type.equals("sparrow")) note(name + ": check its spritesheet (" + type + ")");
         JSONArray anims = new JSONArray(), in = c.getJSONArray("animations");
         String start = "idle";
         for (int i = 0; i < in.length(); i++) {
             JSONObject a = in.getJSONObject(i);
             if (a.getString("anim").equals("danceLeft")) start = "danceLeft";
-            JSONObject n = new JSONObject().put("name", a.getString("anim")).put("prefix", a.getString("name"))
+            String prefix = a.getString("name");
+            JSONObject n = new JSONObject().put("name", a.getString("anim")).put("prefix", prefix)
                     .put("offsets", a.optJSONArray("offsets")).put("frameRate", a.optInt("fps", 24))
                     .put("looped", a.optBoolean("loop"));
             JSONArray ind = a.optJSONArray("indices");
             if (ind != null && ind.length() > 0) n.put("frameIndices", ind);
+            if (type.equals("multisparrow")) {
+                for (String sheet : sheets) {
+                    String xml = "images/" + sheet.trim() + ".xml";
+                    if (files.containsKey(xml) && text(xml).contains("name=\"" + prefix)) {
+                        if (!sheet.trim().equals(image)) n.put("assetPath", sheet.trim());
+                        break;
+                    }
+                }
+            }
             anims.put(n);
         }
         write("data/characters/" + name + ".json", new JSONObject().put("version", "1.0.0").put("name", name)
@@ -215,10 +238,44 @@ class Porter {
             if (s.has(m[1])) c.put("position", s.getJSONArray(m[1]));
             chars.put(m[0], c);
         }
+        JSONArray props = new JSONArray(), objects = s.optJSONArray("objects");
+        for (int i = 0; objects != null && i < objects.length(); i++) {
+            JSONObject o = objects.getJSONObject(i);
+            String type = o.optString("type");
+            int depth = (i + 1) * 10;
+            String who = type.startsWith("boyfriend") ? "bf" : type.startsWith("gf") ? "gf" : type.startsWith("dad") ? "dad" : null;
+            if (who != null) {
+                chars.getJSONObject(who).put("zIndex", depth);
+                continue;
+            }
+            boolean square = type.equals("square");
+            JSONObject prop = new JSONObject().put("name", o.optString("name", "prop" + i)).put("zIndex", depth)
+                    .put("assetPath", square ? "#" + o.optString("color", "FFFFFF").replace("#", "") : o.optString("image"))
+                    .put("position", new JSONArray().put(o.optDouble("x", 0)).put(o.optDouble("y", 0)))
+                    .put("scale", o.optJSONArray("scale")).put("scroll", o.optJSONArray("scroll"))
+                    .put("alpha", o.optDouble("alpha", 1)).put("isPixel", !o.optBoolean("antialiasing", true))
+                    .put("flipX", o.optBoolean("flipX"));
+            JSONArray in = o.optJSONArray("animations");
+            if (type.equals("animatedSprite") && in != null) {
+                JSONArray anims = new JSONArray();
+                for (int j = 0; j < in.length(); j++) {
+                    JSONObject a = in.getJSONObject(j);
+                    JSONObject n = new JSONObject().put("name", a.optString("anim")).put("prefix", a.optString("name"))
+                            .put("frameRate", a.optInt("fps", 24)).put("looped", a.optBoolean("loop"))
+                            .put("offsets", a.optJSONArray("offsets"));
+                    JSONArray ind = a.optJSONArray("indices");
+                    if (ind != null && ind.length() > 0) n.put("frameIndices", ind);
+                    anims.put(n);
+                }
+                prop.put("animType", files.containsKey("images/" + o.optString("image") + ".txt") ? "packer" : "sparrow")
+                        .put("animations", anims).put("startingAnimation", o.optString("firstAnimation"));
+            }
+            props.put(prop);
+        }
         write("data/stages/" + name + ".json", new JSONObject().put("version", "1.0.1").put("name", name)
-                .put("cameraZoom", s.optDouble("defaultZoom", 1)).put("directory", "shared")
-                .put("props", new JSONArray()).put("characters", chars).toString(2));
-        note(name + ": stage props and character positions need adjusting in the Stage Editor");
+                .put("cameraZoom", s.optDouble("defaultZoom", 0.9)).put("directory", "shared")
+                .put("props", props).put("characters", chars).toString(2));
+        note(name + ": check character positions in the Stage Editor (" + props.length() + " props converted)");
     }
 
     private void week(String p, String name) throws Exception {
@@ -252,9 +309,8 @@ class Porter {
         }
         log.accept("Asking Gemini: " + p);
         String prompt = "Port this Psych Engine script to a Friday Night Funkin' V-Slice 0.8.x .hxc scripted class. "
-                + "Use only classes and callbacks you are sure exist, such as Module, Song, Stage, NoteKind, SongEvent "
-                + "and PlayState.instance. Never call Psych Lua functions. Give the class a unique name. "
-                + "Mark anything you cannot port with // TODO. Reply with code only. File path: " + p + "\n\n" + text(p);
+                + "Follow the reference below. Reply with code only.\n\nREFERENCE:\n" + guides
+                + "\n\nSCRIPT PATH: " + p + "\n\n" + text(p);
         try {
             String code = gemini(prompt).replaceAll("(?m)^```.*$", "").trim();
             write("scripts/" + base(p).replaceAll("[^A-Za-z0-9]", "_") + ".hxc", code + "\n");
@@ -292,12 +348,25 @@ class Porter {
         }
     }
 
+    private String resource(String name) throws IOException {
+        InputStream in = Porter.class.getClassLoader().getResourceAsStream("assets/" + name);
+        if (in != null) return read(in);
+        note("Guide " + name + " could not be loaded");
+        return "";
+    }
+
     private void note(String s) {
         if (report.indexOf("\n- " + s + "\n") < 0) report.append("- ").append(s).append("\n");
     }
 
+    /* Same rule as Psych's Paths.formatToSongPath. */
     private static String id(String s) {
-        return s.trim().replace(' ', '-').toLowerCase(Locale.ROOT);
+        return s.replaceAll("[~&;:<>#\\s]", "-").replaceAll("[.,'\"%?!]", "").trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String stageId(String s) {
+        String v = id(s);
+        return v.isEmpty() || v.equals("stage") ? "mainStage" : v;
     }
 
     private static String base(String s) {
